@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from secrets import compare_digest
 from typing import Any
 from fastapi import WebSocket
 from pydantic import BaseModel, ConfigDict, Field
@@ -54,7 +55,7 @@ class WorkerRegistry:
         Returns:
             (success, session_id, rejection_reason)
         """
-        if reg.token != self.auth_token:
+        if not compare_digest(reg.token.encode(), self.auth_token.encode()):
             logger.warning(f"Worker '{reg.worker_id}' rejected: invalid authentication token")
             return False, "", "Authentication failed: invalid worker_auth_token"
 
@@ -80,7 +81,7 @@ class WorkerRegistry:
     def record_heartbeat(self, hb: WorkerHeartbeat) -> bool:
         """Update last heartbeat timestamp and VRAM telemetry for session."""
         worker = self.sessions.get(hb.session_id)
-        if not worker:
+        if not worker or hb.worker_id != worker.worker_id:
             return False
         worker.last_heartbeat = time.time()
         worker.status = hb.status

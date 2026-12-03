@@ -26,16 +26,11 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install .
-          pip install websockets fastapi httpx uvicorn pillow pydantic
+          pip install '.[test]'
 
-      - name: Run Platform Tests (Phase 1, 2, 3, 4, 5)
+      - name: Run Platform and OCR Regression Tests
         run: |
-          python -m unittest discover -s tests -v
-
-      - name: Run OCR Benchmark Regression Tests
-        run: |
-          python -m unittest discover -s research/ocr_benchmark/tests -v
+          python -m pytest -q tests research/ocr_benchmark/tests
 
       - name: Run Phase 4 Ablation Pipeline Verification
         run: |
@@ -44,3 +39,9 @@ jobs:
       - name: Build Gateway Docker Image
         run: |
           docker build -t vlm-gateway:ci -f infra/docker/Dockerfile.gateway .
+
+      - name: Verify Gateway Container Auth and Session Ownership
+        env:
+          VLM_TEST_GATEWAY_IMAGE: vlm-gateway:ci
+        run: |
+          python -m pytest -q tests/integration/test_gateway_security.py

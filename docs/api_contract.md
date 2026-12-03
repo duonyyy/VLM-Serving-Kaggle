@@ -190,7 +190,7 @@ The VLM Worker API provides a low-latency, strictly validated HTTP serving inter
 
 ## 3. Error Handling
 
-All errors return JSON adhering to the `ErrorResponse` schema:
+Gateway authentication and payload validation errors, and worker inference/validation/model errors, return the `ErrorResponse` schema:
 
 ```json
 {
@@ -207,11 +207,34 @@ All errors return JSON adhering to the `ErrorResponse` schema:
 ### HTTP Status Codes
 | Code | Error Type | Cause |
 |---|---|---|
+| `401 Unauthorized` | `AuthenticationError` | Missing, malformed or incorrect Gateway Bearer API key. Includes `WWW-Authenticate: Bearer`. |
 | `400 Bad Request` | `invalid_request_error` | Corrupted image, unsupported format, SSRF violation, oversize payload. |
 | `404 Not Found` | `not_found_error` | Model ID not found. |
 | `422 Unprocessable` | `validation_error` | Pydantic payload schema violation. |
 | `503 Service Unavailable` | `runtime_error` | Model not loaded or worker initializing. |
 | `500 Internal Error` | `internal_failure` | Unexpected model crash or GPU driver fault. |
+
+### Model routing and worker identity (P0-A, 2026-12-04)
+
+Model selection accepts exact identifiers and the explicit aliases in
+`packages/contracts/models.py`, ignoring case and surrounding whitespace.
+For example, `qwen3-vl-2b` matches `Qwen/Qwen3-VL-2B-Instruct`.
+Substring matching is disabled: `qwen`, `2b`, an empty ID, or an unregistered
+`-AWQ` suffix cannot select that model. Existing `any` / `default` selectors remain supported.
+Custom model identifiers require an exact normalized match or a configured alias.
+
+Gateway returns `404` with `error.code=model_not_found` when workers are connected
+but none serves the requested ID. An empty worker pool or unavailable capacity
+returns `503` with `error.code=no_workers_available`.
+After scheduling, the dispatch payload contains the selected worker's model ID.
+The shared executor checks the model again before image decoding or inference,
+covering both direct HTTP and outbound WebSocket workers.
+
+A result can resolve a pending job only when its sending socket session owns the
+job and its `request_id` exactly matches the dispatch, including rejection of an
+empty `request_id`. Heartbeats must name that socket's session and the registered
+`worker_id`. Reconnecting with the same `worker_id` creates a different session
+and grants no authority over jobs assigned to another session.
 
 ---
 

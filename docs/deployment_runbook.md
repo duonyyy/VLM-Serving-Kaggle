@@ -36,6 +36,16 @@ VLM_CACHE_MAX_ENTRIES="5000"
 VLM_SCHEDULING_STRATEGY="least_loaded"
 ```
 
+Gateway dùng thứ tự **cờ CLI được truyền rõ ràng → biến môi trường → giá trị mặc định**.
+Khi không truyền `--token` / `--client-key`, CLI giữ các giá trị
+`VLM_WORKER_AUTH_TOKEN` / `VLM_CLIENT_API_KEY`. `create_gateway_app()` cũng đọc env
+tại lúc tạo app. Client key rỗng hoặc không đặt giữ chế độ không yêu cầu client auth;
+worker token mặc định chỉ phục vụ cấu hình phát triển hiện có.
+
+Sau khi khởi động, kiểm tra `/v1/models`: không có key phải nhận `401`, còn header
+`Authorization: Bearer <VLM_CLIENT_API_KEY>` đúng phải nhận `200`. `/health/live`
+không yêu cầu key. HTTP 200 khi chưa đặt client key không chứng minh auth đã bật.
+
 ---
 
 ## 3. Quy Trình Cài Đặt GPU Server Lần Đầu
