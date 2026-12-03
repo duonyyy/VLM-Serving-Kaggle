@@ -10,6 +10,7 @@ from PIL import Image
 from packages.image_processing.dynamic_resizer import DynamicResizer, ResolutionPolicy
 from packages.image_processing.resizer import prepare_image
 from .base import BaseModelAdapter, InferenceResult
+from packages.contracts.control import current_control, check_execution
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"
 DEFAULT_MAX_EDGE = 1280
@@ -136,15 +137,37 @@ class QwenVLAdapter(BaseModelAdapter):
         temperature: float = 0.0,
         **kwargs: Any,
     ) -> InferenceResult:
+        try:
+            return self._infer(prompt, image, max_tokens, temperature, **kwargs)
+        finally:
+            # Also covers exceptions/cancellation in preprocessing, before generate.
+            if self.torch is not None and self.model is not None and self.device_name.startswith("cuda"):
+                try:
+                    self.torch.cuda.synchronize(self.model.device)
+                except Exception:
+                    self._status = "ERROR"
+                    self._error_message = "CUDA completion could not be confirmed"
+                    raise
+
+    def _infer(
+        self,
+        prompt: str,
+        image: Image.Image | None = None,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        **kwargs: Any,
+    ) -> InferenceResult:
         if self._status != "READY" or self.model is None or self.processor is None:
             raise RuntimeError(f"Qwen adapter is not ready (current status: {self._status})")
 
         torch = self.torch
+        check_execution()
+        control = current_control()
         is_cuda = self.device_name.startswith("cuda")
 
         if is_cuda:
-            torch.cuda.synchronize(0)
-            torch.cuda.reset_peak_memory_stats(0)
+            torch.cuda.synchronize(self.model.device)
+            torch.cuda.reset_peak_memory_stats(self.model.device)
 
         # Preprocessing phase
         prep_start = time.perf_counter()
@@ -155,6 +178,7 @@ class QwenVLAdapter(BaseModelAdapter):
         extra_images: list[Image.Image] = list(kwargs.get("images") or [])
         input_images = ([image] if image is not None else []) + extra_images
         for idx_img, img in enumerate(input_images):
+            check_execution()
             target_edge = self.max_image_edge
             if self.resizer is not None:
                 # Orient first, then apply DynamicResizer policy
@@ -180,7 +204,7 @@ class QwenVLAdapter(BaseModelAdapter):
         ).to(self.model.device)
 
         if is_cuda:
-            torch.cuda.synchronize(0)
+            torch.cuda.synchronize(self.model.device)
         preprocessing_ms = (time.perf_counter() - prep_start) * 1000
 
         # Generation phase
@@ -192,11 +216,28 @@ class QwenVLAdapter(BaseModelAdapter):
         if temperature > 0.0:
             gen_kwargs["temperature"] = temperature
 
-        with torch.inference_mode():
-            generated = self.model.generate(**inputs, **gen_kwargs)
+        if control is not None:
+            from transformers import StoppingCriteria, StoppingCriteriaList
 
-        if is_cuda:
-            torch.cuda.synchronize(0)
+            class CancelOrDeadline(StoppingCriteria):
+                def __call__(self, input_ids, scores, **unused):
+                    return torch.full((input_ids.shape[0],), control.should_stop,
+                                      device=input_ids.device, dtype=torch.bool)
+
+            gen_kwargs["stopping_criteria"] = StoppingCriteriaList([CancelOrDeadline()])
+        check_execution()
+        try:
+            with torch.inference_mode():
+                generated = self.model.generate(**inputs, **gen_kwargs)
+        finally:
+            if is_cuda:
+                try:
+                    torch.cuda.synchronize(self.model.device)
+                except Exception:
+                    self._status = "ERROR"
+                    self._error_message = "CUDA completion could not be confirmed"
+                    raise
+        check_execution()
         inference_ms = (time.perf_counter() - infer_start) * 1000
 
         input_tokens = int(inputs["input_ids"].shape[-1])
@@ -214,8 +255,8 @@ class QwenVLAdapter(BaseModelAdapter):
             "processed_size": processed_size,
         }
         if is_cuda:
-            extra_info["peak_torch_allocated_bytes"] = int(torch.cuda.max_memory_allocated(0))
-            extra_info["peak_torch_reserved_bytes"] = int(torch.cuda.max_memory_reserved(0))
+            extra_info["peak_torch_allocated_bytes"] = int(torch.cuda.max_memory_allocated(self.model.device))
+            extra_info["peak_torch_reserved_bytes"] = int(torch.cuda.max_memory_reserved(self.model.device))
 
         finish_reason = "length" if output_tokens >= max_tokens else "stop"
 

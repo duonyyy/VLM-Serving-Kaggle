@@ -9,6 +9,7 @@ import uvicorn
 
 from apps.gateway.config import GatewayConfig
 from apps.gateway.app import create_gateway_app
+from packages.contracts.limits import MAX_MESSAGE_BYTES
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,7 +37,8 @@ def main() -> None:
     gateway_app = create_gateway_app(config)
     print(f"[*] Starting VLM Gateway on http://{config.host}:{config.port}")
     print(f"[*] Worker registration WebSocket endpoint: ws://{config.host}:{config.port}/workers/connect")
-    uvicorn.run(gateway_app, host=config.host, port=config.port, log_level="info")
+    uvicorn.run(gateway_app, host=config.host, port=config.port, log_level="info",
+                ws_max_size=MAX_MESSAGE_BYTES, ws_max_queue=1, ws_per_message_deflate=False)
 
 
 if __name__ == "__main__":

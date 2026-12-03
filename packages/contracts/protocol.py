@@ -19,6 +19,7 @@ class WorkerRegister(BaseModel):
     token: str = Field(description="Shared secret token for worker authentication")
     capabilities: ModelCapabilities = Field(default_factory=ModelCapabilities)
     device_info: dict[str, Any] = Field(default_factory=dict)
+    protocol_version: Literal[1, 2] = 1
 
 
 class GatewayRegisterAck(BaseModel):
@@ -57,7 +58,9 @@ class GatewayJobDispatch(BaseModel):
     request_id: str
     endpoint: str = Field(description="/v1/chat/completions or /v1/extract")
     payload: dict[str, Any]
-    timeout_sec: float = 60.0
+    timeout_sec: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    deadline_unix_ms: int | None = None
+    session_id: str | None = None
 
 
 class WorkerJobResult(BaseModel):
@@ -70,6 +73,7 @@ class WorkerJobResult(BaseModel):
     result: dict[str, Any] | None = None
     error: str | None = None
     timing: TimingBreakdown | None = None
+    error_code: str | None = None
 
 
 class GatewayJobCancel(BaseModel):
@@ -78,6 +82,15 @@ class GatewayJobCancel(BaseModel):
     type: Literal["job_cancel"] = "job_cancel"
     job_id: str
     reason: str
+
+
+class WorkerJobCancelAck(BaseModel):
+    """Nonterminal receipt only; capacity is released by job_result, never ACK."""
+
+    type: Literal["job_cancel_ack"] = "job_cancel_ack"
+    job_id: str
+    request_id: str
+    state: Literal["cancel_requested", "not_found"]
 
 
 ProtocolMessage = Annotated[
@@ -89,6 +102,7 @@ ProtocolMessage = Annotated[
         GatewayJobDispatch,
         WorkerJobResult,
         GatewayJobCancel,
+        WorkerJobCancelAck,
     ],
     Field(discriminator="type"),
 ]

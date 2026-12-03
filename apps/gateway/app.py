@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import time
 import uuid
+import asyncio
+from contextlib import asynccontextmanager
 from secrets import compare_digest
 from typing import Any
 
@@ -13,16 +15,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from packages.contracts.chat import ChatCompletionRequest, ChatCompletionResponse
 from packages.contracts.errors import ErrorDetail, ErrorResponse, ModelNotFoundError
 from packages.contracts.extraction import ExtractionRequest, ExtractionResponse
 from packages.contracts.models import ModelListResponse
+from packages.contracts.limits import ServingLimits, PayloadTooLargeError, validate_image_sources, MAX_MESSAGE_BYTES, MAX_REGISTER_BYTES
+from packages.worker_runtime.ingress import IngressLimitsMiddleware, await_connected
 from packages.contracts.protocol import (
     GatewayHeartbeatAck,
     GatewayRegisterAck,
     WorkerHeartbeat,
     WorkerJobResult,
+    WorkerJobCancelAck,
     WorkerRegister,
 )
 from packages.caching.cache import InferenceCache
@@ -65,13 +71,27 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
         default_timeout_sec=cfg.job_timeout_sec,
         cache=cache,
         scheduler=scheduler,
+        cancel_grace_sec=cfg.cancel_grace_sec,
+        max_queue_bytes=cfg.queue_max_bytes,
     )
+    limits = ServingLimits.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        maintenance = asyncio.create_task(dispatcher.maintain())
+        try:
+            yield
+        finally:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
+            await dispatcher.close()
 
     app = FastAPI(
 
         title="VLM Serving Gateway",
         description="Control plane dispatching inference jobs across outbound-connected remote workers.",
         version="1.0.0",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -110,6 +130,12 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
         global_metrics.set_pending_jobs(dispatcher.pending_count)
 
         return response
+
+    @app.exception_handler(PayloadTooLargeError)
+    async def payload_limit_handler(request: Request, exc: PayloadTooLargeError) -> JSONResponse:
+        return JSONResponse(status_code=413, content=ErrorResponse(
+            error=ErrorDetail(message=str(exc), type="invalid_request_error", code="payload_too_large"),
+            request_id=get_request_id()).model_dump())
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -232,14 +258,20 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
         request_id = get_request_id() or f"req_{uuid.uuid4().hex[:12]}"
         request.state.model = model_id or "default"
         try:
-            result = await dispatcher.dispatch_job(
+            result = await await_connected(request, dispatcher.dispatch_job(
                 endpoint=endpoint,
                 payload=payload,
                 request_id=request_id,
                 model_id=model_id,
                 timeout_sec=cfg.job_timeout_sec,
-            )
+                deadline_monotonic=getattr(request.state, "deadline_monotonic", None),
+                payload_size_bytes=getattr(request.state, "body_bytes", None),
+            ))
             return JSONResponse(status_code=200, content=result)
+        except ClientDisconnect:
+            return JSONResponse(status_code=499, content=ErrorResponse(
+                error=ErrorDetail(message="Client disconnected", type="invalid_request_error", code="client_disconnected"),
+                request_id=request_id).model_dump())
         except ModelNotFoundError as exc:
             return JSONResponse(
                 status_code=404,
@@ -284,6 +316,7 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_client_api_key)])
     async def chat_completions(request: Request, req: ChatCompletionRequest) -> Any:
         """OpenAI-compatible chat completions endpoint routed to a remote worker."""
+        validate_image_sources(req.get_image_urls(), limits)
         return await _dispatch_with_error_handling(
             request=request,
             endpoint="/v1/chat/completions",
@@ -294,6 +327,7 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
     @app.post("/v1/extract", dependencies=[Depends(verify_client_api_key)])
     async def extract(request: Request, req: ExtractionRequest) -> Any:
         """Document information extraction endpoint routed to a remote worker."""
+        validate_image_sources([req.image_url], limits)
         return await _dispatch_with_error_handling(
             request=request,
             endpoint="/v1/extract",
@@ -310,7 +344,10 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
 
         try:
             # Step 1: Handshake
-            init_text = await websocket.receive_text()
+            init_text = await asyncio.wait_for(websocket.receive_text(), cfg.registration_timeout_sec)
+            if len(init_text.encode("utf-8")) > MAX_REGISTER_BYTES:
+                await websocket.close(code=1009)
+                return
             data = json.loads(init_text)
             if data.get("type") != "register":
                 await websocket.send_text(
@@ -343,6 +380,12 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
             # Step 2: Message loop
             while True:
                 msg_text = await websocket.receive_text()
+                if session_id not in registry.sessions:
+                    await websocket.close(code=1008)
+                    return
+                if len(msg_text.encode("utf-8")) > MAX_MESSAGE_BYTES:
+                    await websocket.close(code=1009)
+                    return
                 msg_data = json.loads(msg_text)
                 msg_type = msg_data.get("type")
 
@@ -355,6 +398,9 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
                     elif registry.record_heartbeat(hb):
                         await websocket.send_text(GatewayHeartbeatAck().model_dump_json())
 
+                elif msg_type == "job_cancel_ack":
+                    dispatcher.acknowledge_cancel(WorkerJobCancelAck.model_validate(msg_data), session_id)
+
                 elif msg_type == "job_result":
                     res = WorkerJobResult.model_validate(msg_data)
                     resolved = dispatcher.resolve_job(res, sender_session_id=session_id)
@@ -366,15 +412,21 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
                 else:
                     logger.warning(f"Unrecognized message type '{msg_type}' from session '{session_id}'")
 
+        except asyncio.TimeoutError:
+            await websocket.close(code=1008, reason="Worker registration timed out")
         except WebSocketDisconnect:
             logger.info(f"Worker session '{session_id}' disconnected")
         except Exception as exc:
-            logger.error(f"Error in worker session '{session_id}': {exc}")
+            logger.error(f"Protocol error in worker session '{session_id}': {type(exc).__name__}")
+            try:
+                await websocket.close(code=1008)
+            except RuntimeError:
+                pass
         finally:
             if session_id:
-                dispatcher.handle_worker_disconnect(session_id)
                 registry.deregister(session_id)
 
+    app.add_middleware(IngressLimitsMiddleware, max_body_bytes=limits.max_body_bytes, timeout_sec=cfg.job_timeout_sec)
     return app
 
 

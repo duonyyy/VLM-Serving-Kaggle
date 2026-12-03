@@ -40,14 +40,7 @@ class WorkerScheduler:
         # Filter candidates matching requested model and available capacity
         candidates = [
             w for w in workers
-            if (
-                w.status == "idle"
-                or (
-                    w.status == "busy"
-                    and w.capabilities.supports_concurrency
-                    and w.in_flight_jobs < w.max_concurrency
-                )
-            )
+            if w.available
             and (matches_model_id(model_id, w.model_id))
         ]
 

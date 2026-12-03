@@ -119,6 +119,50 @@ docker compose -f infra/docker/docker-compose.prod.yml ps
 
 ## 6. Quy Trình Khôi Phục Khi Có Sự Cố (Rollback & Incident Recovery)
 
+### P0-B: deadline, drain và rolling upgrade
+
+Nâng cấp worker trước Gateway để worker mới đăng ký `protocol_version=2` và giữ
+ownership của thread đến khi dừng thật. Worker cũ vẫn chạy unary bình thường nhưng
+sau timeout/cancel sẽ bị đóng session và chặn reconnect v1 cùng worker ID. Gateway
+không tin terminal do nhánh hủy coroutine cũ tạo ra là bằng chứng GPU đã dừng.
+
+Các env phục vụ P0-B, đặt nhất quán cho Gateway và worker khi áp dụng:
+
+```bash
+VLM_JOB_TIMEOUT_SEC="60"
+VLM_CANCEL_GRACE_SEC="5"
+VLM_REGISTRATION_TIMEOUT_SEC="5"
+VLM_QUEUE_MAX_SIZE="100"
+VLM_QUEUE_MAX_BYTES="134217728"
+VLM_MAX_BODY_BYTES="33554432"
+VLM_MAX_IMAGES="4"
+VLM_MAX_TOTAL_IMAGE_BYTES="20971520"
+VLM_MAX_TOTAL_IMAGE_PIXELS="40000000"
+VLM_WORKER_MAX_PENDING="8"
+```
+
+CLI `apps.gateway.server` đã đặt WS max size 32 MiB, max queue 1 và tắt compression.
+Nếu khởi chạy ASGI bằng lệnh Uvicorn riêng, phải dùng cùng giới hạn:
+
+```bash
+uvicorn apps.gateway.app:app --host 0.0.0.0 --port 8000 \
+  --ws-max-size 33554432 --ws-max-queue 1 --no-ws-per-message-deflate
+```
+
+HTTP 504 chỉ chứng minh deadline đã hết. `job_cancel_ack` cũng chưa chứng minh
+inference đã dừng. Gateway giữ slot và byte reservation đến terminal hợp lệ; hết
+cancel grace thì đánh dấu unknown và đóng session. Worker v2 phải drain execution
+của session cũ trước reconnect. Không tự gửi lại job có kết quả unknown.
+
+Khi backend treo và không hợp tác với cancellation, graceful shutdown có thể chờ
+mãi. Dừng tiến trình cũ bằng supervisor rồi xác minh nó đã thoát trước khi tạo
+worker thay thế trên cùng GPU. Không restart Gateway để xóa fencing khi thread cũ
+còn chạy: registry/job/fence hiện chỉ ở RAM. Durability và HA thuộc P3.
+
+Byte budget của dispatcher tính payload mã hóa và overhead bảo thủ, không phải
+tổng RSS của Python/HTTP sockets/JSON objects. Giới hạn connection/concurrency và
+body size tại reverse proxy vẫn phải phù hợp dung lượng máy.
+
 ### Kịch bản 1: GPU Worker bị lỗi OOM hoặc treo
 1. Khóa hàng đợi Gateway và khởi động lại container worker:
    ```bash

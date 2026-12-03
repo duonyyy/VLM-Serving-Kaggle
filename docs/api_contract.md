@@ -238,7 +238,68 @@ and grants no authority over jobs assigned to another session.
 
 ---
 
-## 4. Python Client Usage
+## 4. Serving Lifecycle and Limits
+
+### P0-B serving lifecycle and resource limits (2026-12-04)
+
+One monotonic deadline starts when the serving ingress begins reading the request
+body. It covers upload, parsing, admission, worker acquisition, WebSocket send and
+inference. Gateway dispatch includes optional `deadline_unix_ms` and `session_id`;
+the worker uses the smaller of its relative budget and the remaining absolute
+deadline. Keep server clocks synchronized. These internal fields do not change
+the public request or unary success response schemas.
+
+Gateway retains assigned capacity after HTTP timeout/disconnect. A version-2
+worker's `job_cancel_ack` acknowledges receipt, not compute termination. Only a
+matching terminal `job_result` or removal of that session releases its reservation.
+If no terminal outcome arrives within `VLM_CANCEL_GRACE_SEC` (default 5 seconds),
+Gateway closes and quarantines the session with an unknown execution outcome.
+No job is automatically replayed. A reconnecting worker drains the prior session's
+actual execution before registering its next session.
+
+Updated workers register `protocol_version=2`. Missing version means legacy v1;
+ordinary v1 unary requests remain supported. After a v1 timeout/cancellation,
+Gateway disconnects all v1 sessions with that worker ID and fences v1 reconnects:
+their previous implementation may acknowledge cancellation before its thread stops.
+Upgrade/restart that worker with version 2. Fences and jobs are in memory and do
+not survive a Gateway restart; do not restart Gateway to clear an unknown execution
+while an old worker process may still be running.
+
+| Budget | Default | Configuration |
+|---|---|---|
+| HTTP request body | 32 MiB, checked while reading before JSON parsing | `VLM_MAX_BODY_BYTES`, may lower the hard limit |
+| WS message | 32 MiB, one buffered message per connection, compression disabled in CLI | Fixed shared hard limit; external Uvicorn launches must set equivalent WS flags |
+| Worker registration | 16 KiB, 5 seconds | `VLM_REGISTRATION_TIMEOUT_SEC` controls time |
+| Retained Gateway requests | 100 slots; 128 MiB logical encoded-payload budget including 1 KiB/job overhead | `VLM_QUEUE_MAX_SIZE`, `VLM_QUEUE_MAX_BYTES`; this is not an RSS cap |
+| Direct HTTP worker executions | 8 admitted jobs including the running job; one inference lock | `VLM_WORKER_MAX_PENDING` |
+| Outbound worker executions | One admitted job; duplicate IDs retained for the last 128 dispatches of the session | Single-thread backend transport; no unbounded waiting task queue |
+| Image count | 4 per request | `VLM_MAX_IMAGES` |
+| Decoded image bytes | 20 MiB/image and 20 MiB/request | `VLM_MAX_TOTAL_IMAGE_BYTES` may lower the aggregate limit |
+| Aggregate image pixels | 40,000,000/request; existing 20,000,000/image limit remains | `VLM_MAX_TOTAL_IMAGE_PIXELS` |
+
+Serving rejects file paths; local callers retain `decode_image(..., allow_local_files=True)`
+by default. The SDK reads local images and sends a data URI. URL downloads stream
+under the remaining byte budget, reject oversized Content-Length and unexpected
+HTTP content compression, and close the response on rejection. Base64 length is
+checked before decoding. Existing URL safety validation remains; this change does
+not add DNS pinning or claim to eliminate DNS-rebinding TOCTOU.
+
+Additional HTTP outcomes: body upload deadline `408`; body/image/WS-dispatch budget
+`413`; Gateway admission count/bytes exhausted `429`; disconnected client `499`
+(normally observable only in server logs); execution deadline `504`. Direct worker
+capacity exhaustion returns `503`. Third-party adapters that ignore cooperative
+cancellation keep their execution lock until their real thread returns. Qwen checks
+stopping criteria between generation steps; an in-progress kernel/prefill is not
+forcibly interrupted. Graceful worker shutdown drains the thread and can wait
+indefinitely for a hung backend; use a supervisor to terminate the old process
+before starting a replacement on the same device.
+
+If CUDA synchronization cannot confirm completion, Qwen marks the adapter ERROR.
+The worker reports `execution_unknown`, Gateway retires that session with 503,
+and the unhealthy worker waits for shutdown rather than reconnecting to accept
+more jobs. This path is covered by scripted CUDA-contract tests, not GPU execution.
+
+## 5. Python Client Usage
 
 ```python
 from client import VLMClient

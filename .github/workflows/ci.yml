@@ -44,4 +44,4 @@ jobs:
         env:
           VLM_TEST_GATEWAY_IMAGE: vlm-gateway:ci
         run: |
-          python -m pytest -q tests/integration/test_gateway_security.py
+          python -m pytest -q tests/integration/test_gateway_security.py tests/integration/test_p0b_gateway_lifecycle.py

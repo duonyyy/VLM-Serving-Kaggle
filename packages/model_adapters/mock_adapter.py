@@ -8,6 +8,7 @@ from typing import Any
 from PIL import Image
 
 from .base import BaseModelAdapter, InferenceResult
+from packages.contracts.control import current_control, check_execution
 
 
 class MockAdapter(BaseModelAdapter):
@@ -46,6 +47,7 @@ class MockAdapter(BaseModelAdapter):
     ) -> InferenceResult:
         if self._status != "READY":
             raise RuntimeError(f"Model {self.model_id} is not in READY state (current: {self._status})")
+        check_execution()
 
         if self.simulate_oom:
             raise RuntimeError("CUDA out of memory. Tried to allocate 4.00 GiB (GPU 0; 15.78 GiB total capacity)")
@@ -64,7 +66,11 @@ class MockAdapter(BaseModelAdapter):
         infer_start = time.perf_counter()
         # Simulate inference time
         if self.simulate_latency_ms > 0:
-            time.sleep(self.simulate_latency_ms / 1000.0)
+            control = current_control()
+            if control is not None:
+                control.wait(self.simulate_latency_ms / 1000.0)
+            else:
+                time.sleep(self.simulate_latency_ms / 1000.0)
 
         # Generate realistic output based on prompt context
         prompt_lower = prompt.lower()

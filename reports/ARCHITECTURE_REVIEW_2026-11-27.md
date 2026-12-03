@@ -4,6 +4,8 @@ Ngày đánh giá: **27/11/2026, Asia/Bangkok**. Phạm vi: source hiện tại,
 
 **Cập nhật 04/12/2026:** báo cáo dưới đây giữ nguyên snapshot audit. Việc triển khai P0-A được ghi riêng tại [P0A_IMPLEMENTATION_2026-12-04.md](P0A_IMPLEMENTATION_2026-12-04.md); các số test và mô tả lỗi bên dưới không phải trạng thái mới nhất.
 
+P0-B đã có bản triển khai lifecycle/deadline/cancellation và transport budgets: [P0B_IMPLEMENTATION_2026-12-04.md](P0B_IMPLEMENTATION_2026-12-04.md), kèm bằng chứng test và giới hạn kiểm chứng riêng.
+
 ## 1. Kết luận điều hành
 
 Repository có nền tảng tốt cho một hệ serving thử nghiệm: contract dùng chung, hai đường Worker HTTP / reverse WebSocket, executor dùng chung, adapter độc lập, giới hạn ảnh, queue admission có giới hạn, heartbeat/reconnect và test qua HTTP/WebSocket thật với inference giả lập. Tuy nhiên, **chưa đủ bằng chứng để gọi là production-ready hoặc đã chứng minh tối ưu trên T4**. Các điểm nghẽn ưu tiên hiện nay là tính đúng đắn của lifecycle job, cache và contract; chất lượng bằng chứng đánh giá; cùng đường cấu hình/dependency khi deploy. Continuous batching là bước tiếp theo có giá trị, nhưng không giải quyết các lỗi này.

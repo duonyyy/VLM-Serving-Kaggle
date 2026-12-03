@@ -11,6 +11,9 @@ class GatewayConfig(BaseModel):
 
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000)
+    queue_max_bytes: int = Field(default_factory=lambda: int(os.getenv("VLM_QUEUE_MAX_BYTES", str(128 * 1024 * 1024))), gt=0)
+    cancel_grace_sec: float = Field(default_factory=lambda: float(os.getenv("VLM_CANCEL_GRACE_SEC", "5")), gt=0, allow_inf_nan=False)
+    registration_timeout_sec: float = Field(default_factory=lambda: float(os.getenv("VLM_REGISTRATION_TIMEOUT_SEC", "5")), gt=0, allow_inf_nan=False)
     worker_auth_token: str = Field(
         default_factory=lambda: os.getenv("VLM_WORKER_AUTH_TOKEN", "vlm_worker_secret_2026"),
         description="Shared secret required for workers to register",
@@ -21,14 +24,17 @@ class GatewayConfig(BaseModel):
     )
     queue_max_size: int = Field(
         default_factory=lambda: int(os.getenv("VLM_QUEUE_MAX_SIZE", "100")),
+        gt=0,
         description="Maximum concurrent pending jobs in queue",
     )
     job_timeout_sec: float = Field(
         default_factory=lambda: float(os.getenv("VLM_JOB_TIMEOUT_SEC", "60.0")),
+        gt=0, allow_inf_nan=False,
         description="Maximum wait time for worker inference",
     )
     heartbeat_timeout_sec: float = Field(
         default_factory=lambda: float(os.getenv("VLM_HEARTBEAT_TIMEOUT_SEC", "20.0")),
+        gt=0, allow_inf_nan=False,
         description="TTL before worker is declared offline",
     )
     enable_cache: bool = Field(
