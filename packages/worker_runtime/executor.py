@@ -16,6 +16,8 @@ from packages.contracts.chat import (
     UsageInfo,
 )
 from packages.contracts.extraction import ExtractionRequest, ExtractionResponse, InvoiceData
+from packages.contracts.errors import ModelNotFoundError
+from packages.contracts.models import matches_model_id
 from packages.image_processing.decoder import decode_image
 from packages.model_adapters.base import BaseModelAdapter
 
@@ -87,6 +89,8 @@ def execute_chat_completion(
     payload: ChatCompletionRequest,
 ) -> ChatCompletionResponse:
     """Synchronously execute a ChatCompletionRequest on a loaded BaseModelAdapter."""
+    if not matches_model_id(payload.model, adapter.model_id):
+        raise ModelNotFoundError(f"Model '{payload.model}' not found on this worker (serving '{adapter.model_id}')")
     start_e2e = time.perf_counter()
     user_prompt = payload.get_user_prompt()
     if not user_prompt:
@@ -147,6 +151,8 @@ def execute_extraction(
     request_id: str,
 ) -> ExtractionResponse:
     """Synchronously execute an ExtractionRequest on a loaded BaseModelAdapter."""
+    if not matches_model_id(payload.model, adapter.model_id):
+        raise ModelNotFoundError(f"Model '{payload.model}' not found on this worker (serving '{adapter.model_id}')")
     start_e2e = time.perf_counter()
     prep_start = time.perf_counter()
     try:

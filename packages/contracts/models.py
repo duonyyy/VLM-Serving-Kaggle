@@ -76,20 +76,18 @@ MODEL_ALIASES: dict[str, list[str]] = {
 }
 
 
-def matches_model_id(requested: str | None, candidate: str) -> bool:
-    """Check if requested model identifier matches candidate model or its aliases."""
-    if not requested or requested == "any" or requested == "default":
-        return True
-    req = requested.strip().lower()
-    cand = candidate.strip().lower()
-    if req == cand:
-        return True
-    if req in cand or cand in req:
-        return True
+def canonical_model_id(model_id: str) -> str:
+    """Normalize an exact ID or an explicitly configured alias, never a substring."""
+    normalized = model_id.strip().lower()
     for canonical, aliases in MODEL_ALIASES.items():
-        canonical_lower = canonical.lower()
-        alias_lowers = [a.lower() for a in aliases]
-        all_group = [canonical_lower] + alias_lowers
-        if (req in all_group) and (cand in all_group):
-            return True
-    return False
+        if normalized == canonical.lower() or any(normalized == alias.strip().lower() for alias in aliases):
+            return canonical.lower()
+    return normalized
+
+
+def matches_model_id(requested: str | None, candidate: str) -> bool:
+    """Match exact IDs/explicit aliases; retain the existing any/default selectors."""
+    if requested is None or requested.strip().lower() in {"any", "default"}:
+        return True
+    req = canonical_model_id(requested)
+    return bool(req) and req == canonical_model_id(candidate)

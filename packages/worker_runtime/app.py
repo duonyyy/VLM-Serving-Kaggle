@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from packages.contracts.chat import ChatCompletionRequest, ChatCompletionResponse
-from packages.contracts.errors import ErrorDetail, ErrorResponse
+from packages.contracts.errors import ErrorDetail, ErrorResponse, ModelNotFoundError
 from packages.contracts.extraction import ExtractionRequest, ExtractionResponse
 from packages.contracts.models import HealthResponse, ModelCard, ModelListResponse, matches_model_id
 from packages.telemetry.context import get_request_id, set_request_id
@@ -57,6 +57,16 @@ def create_app(manager: ModelManager | None = None) -> FastAPI:
         return response
 
     # 2. Structured Error Handlers
+    @app.exception_handler(ModelNotFoundError)
+    async def model_not_found_handler(request: Request, exc: ModelNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content=ErrorResponse(
+                error=ErrorDetail(message=str(exc), type="not_found_error", code="model_not_found", param="model"),
+                request_id=get_request_id(),
+            ).model_dump(),
+        )
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         req_id = get_request_id()
@@ -116,18 +126,14 @@ def create_app(manager: ModelManager | None = None) -> FastAPI:
         for card in cards:
             if card.id == model_id:
                 return card
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Model '{model_id}' not found on this worker",
-        )
+        raise ModelNotFoundError(f"Model '{model_id}' not found on this worker")
 
     @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
     async def chat_completions_endpoint(payload: ChatCompletionRequest) -> ChatCompletionResponse:
         adapter = model_manager.get_adapter()
-        if payload.model and not matches_model_id(payload.model, adapter.model_id):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Model '{payload.model}' not found on this worker (serving '{adapter.model_id}')",
+        if not matches_model_id(payload.model, adapter.model_id):
+            raise ModelNotFoundError(
+                f"Model '{payload.model}' not found on this worker (serving '{adapter.model_id}')"
             )
         async with model_manager.lock:
             return await asyncio.to_thread(execute_chat_completion, adapter, payload)
@@ -136,10 +142,9 @@ def create_app(manager: ModelManager | None = None) -> FastAPI:
     async def structured_extract_endpoint(payload: ExtractionRequest) -> ExtractionResponse:
         req_id = get_request_id()
         adapter = model_manager.get_adapter()
-        if payload.model and not matches_model_id(payload.model, adapter.model_id):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Model '{payload.model}' not found on this worker (serving '{adapter.model_id}')",
+        if not matches_model_id(payload.model, adapter.model_id):
+            raise ModelNotFoundError(
+                f"Model '{payload.model}' not found on this worker (serving '{adapter.model_id}')"
             )
         async with model_manager.lock:
             return await asyncio.to_thread(execute_extraction, adapter, payload, req_id)

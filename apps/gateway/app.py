@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from secrets import compare_digest
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from packages.contracts.chat import ChatCompletionRequest, ChatCompletionResponse
-from packages.contracts.errors import ErrorDetail, ErrorResponse
+from packages.contracts.errors import ErrorDetail, ErrorResponse, ModelNotFoundError
 from packages.contracts.extraction import ExtractionRequest, ExtractionResponse
 from packages.contracts.models import ModelListResponse
 from packages.contracts.protocol import (
@@ -28,7 +31,7 @@ from packages.telemetry.logging import get_logger
 from packages.telemetry.metrics import global_metrics
 
 
-from .config import GatewayConfig, default_config
+from .config import GatewayConfig
 from .dispatcher import (
     JobDispatcher,
     JobTimeoutError,
@@ -44,7 +47,7 @@ logger = get_logger("gateway_app")
 
 def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
     """Factory creating and configuring the Gateway FastAPI application."""
-    cfg = config or default_config
+    cfg = config if config is not None else GatewayConfig()
 
     registry = WorkerRegistry(
         auth_token=cfg.worker_auth_token,
@@ -86,8 +89,7 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def request_id_and_timing_middleware(request: Request, call_next: Any) -> Response:
-        req_id = request.headers.get("x-request-id") or f"gw_{uuid.uuid4().hex[:12]}"
-        set_request_id(req_id)
+        req_id = set_request_id(request.headers.get("x-request-id") or f"gw_{uuid.uuid4().hex[:12]}")
         start_time = time.time()
 
         response = await call_next(request)
@@ -109,20 +111,46 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
 
         return response
 
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=ErrorResponse(
+                error=ErrorDetail(
+                    message=str(exc.detail),
+                    type="AuthenticationError" if exc.status_code == 401 else "invalid_request_error",
+                    code="invalid_api_key" if exc.status_code == 401 else "http_error",
+                ),
+                request_id=get_request_id(),
+            ).model_dump(),
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        message = "; ".join(
+            f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg']}" for err in exc.errors()
+        )
+        return JSONResponse(
+            status_code=422,
+            content=ErrorResponse(
+                error=ErrorDetail(message=message, type="validation_error", code="invalid_payload"),
+                request_id=get_request_id(),
+            ).model_dump(),
+        )
+
     async def verify_client_api_key(authorization: str | None = Header(None)) -> None:
         """Validate optional Bearer token from external client callers."""
         if not cfg.client_api_key:
             return
-        if not authorization or not authorization.startswith("Bearer "):
+        parts = authorization.split() if authorization else []
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not compare_digest(
+            parts[1].encode(), cfg.client_api_key.encode()
+        ):
             raise HTTPException(
                 status_code=401,
-                detail={"error": {"message": "Missing Bearer token", "type": "AuthenticationError"}},
-            )
-        token = authorization.split("Bearer ")[1].strip()
-        if token != cfg.client_api_key:
-            raise HTTPException(
-                status_code=401,
-                detail={"error": {"message": "Invalid API key", "type": "AuthenticationError"}},
+                detail="Missing or invalid Bearer API key",
+                headers={"WWW-Authenticate": "Bearer"},
             )
 
     @app.get("/metrics")
@@ -212,6 +240,14 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
                 timeout_sec=cfg.job_timeout_sec,
             )
             return JSONResponse(status_code=200, content=result)
+        except ModelNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content=ErrorResponse(
+                    error=ErrorDetail(message=str(exc), type="not_found_error", code="model_not_found", param="model"),
+                    request_id=request_id,
+                ).model_dump(),
+            )
         except NoWorkerAvailableError as exc:
             return JSONResponse(
                 status_code=503,
@@ -316,8 +352,7 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
                         logger.warning(
                             f"Rejecting heartbeat with mismatched session_id '{hb.session_id}' on socket '{session_id}'"
                         )
-                    else:
-                        registry.record_heartbeat(hb)
+                    elif registry.record_heartbeat(hb):
                         await websocket.send_text(GatewayHeartbeatAck().model_dump_json())
 
                 elif msg_type == "job_result":

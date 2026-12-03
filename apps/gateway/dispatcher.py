@@ -9,6 +9,8 @@ import uuid
 from typing import Any
 
 from packages.caching.cache import InferenceCache
+from packages.contracts.errors import ModelNotFoundError
+from packages.contracts.models import matches_model_id
 from packages.contracts.protocol import GatewayJobCancel, GatewayJobDispatch, WorkerJobResult
 from packages.telemetry.logging import get_logger
 from packages.telemetry.metrics import global_metrics
@@ -139,6 +141,16 @@ class JobDispatcher:
         wait_for_worker_sec: float = 2.0,
     ) -> dict[str, Any]:
         """Dispatch a job to an available remote worker or return cached result."""
+        # Reject unsupported IDs before cache lookup or worker execution. An empty
+        # pool remains a transient 503 rather than claiming a model does not exist.
+        self.registry.prune_stale_workers()
+        requested_model = model_id if model_id is not None else payload.get("model")
+        if self.registry.sessions and not any(
+            matches_model_id(requested_model, worker.model_id)
+            for worker in self.registry.sessions.values()
+        ):
+            raise ModelNotFoundError(f"Model '{requested_model}' not found in the active worker pool")
+
         # 1. Check Inference Cache
         cache_key = self._extract_cache_key(endpoint, payload, model_id)
         if cache_key and self.cache is not None:
@@ -176,7 +188,7 @@ class JobDispatcher:
         worker: ConnectedWorker | None = None
         try:
             # 2. Acquire Worker using Scheduler policy
-            worker = await self._acquire_worker(model_id=model_id, timeout_sec=wait_for_worker_sec)
+            worker = await self._acquire_worker(model_id=requested_model, timeout_sec=wait_for_worker_sec)
             if not worker:
                 logger.error(f"No worker available for model '{model_id}' (request: {request_id})")
                 raise NoWorkerAvailableError(f"No available remote worker serving model '{model_id or 'any'}'")
@@ -191,7 +203,7 @@ class JobDispatcher:
                 job_id=job_id,
                 request_id=request_id,
                 endpoint=endpoint,
-                payload=payload,
+                payload={**payload, "model": worker.model_id},
                 timeout_sec=timeout,
             )
 
@@ -267,7 +279,7 @@ class JobDispatcher:
             return False
 
         expected_session = self._job_worker_map.get(result.job_id)
-        if expected_session and sender_session_id != expected_session:
+        if not expected_session or sender_session_id != expected_session:
             logger.warning(
                 f"Rejecting result for job '{result.job_id}': sender session '{sender_session_id}' "
                 f"does not match expected owner session '{expected_session}'"
@@ -275,7 +287,7 @@ class JobDispatcher:
             return False
 
         expected_request = self._job_request_map.get(result.job_id)
-        if expected_request and result.request_id and result.request_id != expected_request:
+        if not expected_request or result.request_id != expected_request:
             logger.warning(
                 f"Rejecting result for job '{result.job_id}': request_id '{result.request_id}' "
                 f"does not match expected '{expected_request}'"
