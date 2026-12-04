@@ -41,6 +41,11 @@ class BaseModelAdapter(ABC):
     def capabilities(self) -> ModelCapabilities:
         return self._capabilities
 
+    @property
+    def cache_fingerprint(self) -> str | None:
+        """Unknown/custom deployments bypass caching; no new abstract requirement."""
+        return None
+
     @abstractmethod
     def load(self, config: dict[str, Any] | None = None) -> None:
         """Load model weights, tokenizer, and vision processors into memory/GPU."""

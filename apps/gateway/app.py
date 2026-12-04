@@ -60,7 +60,8 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
         heartbeat_ttl_sec=cfg.heartbeat_timeout_sec,
     )
     cache = (
-        InferenceCache(max_entries=cfg.cache_max_entries, default_ttl_sec=cfg.cache_ttl_sec)
+        InferenceCache(max_entries=cfg.cache_max_entries, default_ttl_sec=cfg.cache_ttl_sec,
+                       max_bytes=cfg.cache_max_bytes, max_entry_bytes=cfg.cache_max_entry_bytes)
         if cfg.enable_cache
         else None
     )
@@ -73,6 +74,7 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
         scheduler=scheduler,
         cancel_grace_sec=cfg.cancel_grace_sec,
         max_queue_bytes=cfg.queue_max_bytes,
+        cache_namespace=cfg.cache_namespace,
     )
     limits = ServingLimits.from_env()
 
@@ -229,15 +231,10 @@ def create_gateway_app(config: GatewayConfig | None = None) -> FastAPI:
         if dispatcher.cache is None:
             return {"enabled": False}
         stats = dispatcher.cache.stats
-        return {
-            "enabled": True,
-            "hits": stats.hits,
-            "misses": stats.misses,
-            "hit_rate": stats.hit_rate,
-            "total_entries": stats.total_entries,
-            "max_entries": stats.max_entries,
-            "saved_latency_ms": stats.saved_latency_ms,
-        }
+        return {"enabled": True, **stats.model_dump(), "hit_rate": stats.hit_rate,
+                "byte_accounting": "utf8_keys_and_stored_json", "single_flight": False,
+                "saved_latency_kind": "sum_source_total_ms_on_hits_estimate"}
+
 
     @app.post("/v1/cache/clear", dependencies=[Depends(verify_client_api_key)])
     async def clear_cache() -> dict[str, str]:

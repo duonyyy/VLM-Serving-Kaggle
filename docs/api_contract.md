@@ -324,3 +324,50 @@ data = client.extract(
 )
 print(data.data)
 ```
+
+
+## Gateway response cache (P0-C)
+
+Gateway-only: `GET /v1/cache/stats` and `POST /v1/cache/clear` use the same
+Bearer authentication as inference. Public unary request/response schemas and SDK
+return types remain compatible. Hits add `cached: true`; chat receives a new
+`id`/`created`, extraction receives the current `request_id`, and `timing.total_ms`
+is measured for the current Gateway lookup, with zero model preprocessing/inference.
+Usage on a hit describes the stored generation, not a newly billed execution.
+
+Keys preserve full validated message roles/order/boundaries, image detail/order,
+max tokens, extraction prompt/schema/field order and canonical model aliases.
+Eligible requests are unary deterministic chat (`temperature=0`, no `extra_params`)
+or extraction, with text-only or inline `data:image/` images. Mutable HTTP(S) URLs,
+local paths, custom options, streaming and unknown deployment identity bypass.
+Only valid successful chat (`stop`/`length`) or extraction `status=completed`
+responses are stored; failures, partial, filtered and cancelled output bypass.
+
+Worker registration adds optional `cache_fingerprint` (64 lowercase hex digits).
+Legacy registrations stay valid and bypass caching. Authenticated workers produce
+this fingerprint from loaded deployment metadata, immutable model/processor
+revisions, engine/dtype/quantization, preprocessing/prompt/schema sources and
+runtime dependency versions. The shipped Mock adapter labels its identity CPU_MOCK.
+Qwen advertises an identity only after a pinned 40-character model AND processor
+revision is loaded; floating revisions and custom adapters bypass. Do not mutate
+weights/config/source in a connected worker; restart/re-register for a new deployment.
+
+Cache lookup requires one unambiguous canonical model/fingerprint across the
+matching connected pool. Mixed deployments or unhealthy/quarantined sessions
+bypass lookup; a successful miss may populate only its actual assigned worker's
+identity. No workers means 503 even when an old entry exists. Wrong model remains
+404 when the pool exists. The server-owned `VLM_CACHE_NAMESPACE` defines one
+shared authorization domain for the Gateway's single client API key (or public
+callers when auth is disabled). Client headers/body cannot select a tenant namespace.
+This is not a multi-tenant authentication system; introducing multiple identities
+requires a server-authenticated namespace resolver before sharing one cache.
+
+Stats include `evictions`, `expirations`, `rejections`, `total_bytes`, `max_bytes`
+and `max_entry_bytes`. `byte_accounting=utf8_keys_and_stored_json` counts retained
+UTF-8 key and response JSON bytes, not process RSS. `saved_latency_ms` is an
+estimate: the sum of observed original `timing.total_ms` for hits, with no invented
+fallback. It is not measured end-to-end latency reduction. Expiry uses monotonic
+time, runs before LRU and during Gateway maintenance/stats; reads/writes own copies.
+Zero count/bytes/TTL disables storage safely. Clear also invalidates writes from
+jobs admitted before the clear. Concurrent misses remain independent jobs;
+`single_flight=false`, so one request's cancellation never cancels another's work.

@@ -20,6 +20,7 @@ class WorkerRegister(BaseModel):
     capabilities: ModelCapabilities = Field(default_factory=ModelCapabilities)
     device_info: dict[str, Any] = Field(default_factory=dict)
     protocol_version: Literal[1, 2] = 1
+    cache_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class GatewayRegisterAck(BaseModel):

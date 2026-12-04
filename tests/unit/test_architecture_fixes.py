@@ -135,19 +135,13 @@ class ArchitectureFixesTests(unittest.TestCase):
             self.assertIn("not found on this worker", resp.text)
 
     def test_cache_collision_prevention_and_fresh_envelope(self) -> None:
-        """Verify message boundary differences and extra params produce distinct keys and fresh envelopes."""
-        dispatcher = JobDispatcher(WorkerRegistry("audit-token"), cache=InferenceCache())
+        """Boundaries differ; unqualified custom generation options bypass response cache."""
+        from packages.caching.policy import response_cache_key
 
         def get_key(messages: list[dict], extra: dict | None = None) -> str | None:
-            return dispatcher._extract_cache_key(
-                "/v1/chat/completions",
-                {
-                    "model": "mock",
-                    "messages": messages,
-                    "extra_params": extra or {},
-                },
-                "mock",
-            )
+            return response_cache_key("/v1/chat/completions", {
+                "model": "mock", "messages": messages, "extra_params": extra or {},
+            }, model="mock", deployment_fingerprint="a" * 64, namespace="test")
 
         # Boundary collision check
         k1 = get_key([{"role": "user", "content": "a b"}])
@@ -159,7 +153,8 @@ class ArchitectureFixesTests(unittest.TestCase):
         # Extra params check
         k_p1 = get_key([{"role": "user", "content": "hello"}], {"top_p": 0.2})
         k_p2 = get_key([{"role": "user", "content": "hello"}], {"top_p": 0.9})
-        self.assertNotEqual(k_p1, k_p2, "Different extra_params must produce distinct keys")
+        self.assertIsNone(k_p1, "Custom generation options must bypass cache")
+        self.assertIsNone(k_p2, "Custom generation options must bypass cache")
 
     def test_empty_invoice_parse_returns_partial(self) -> None:
         """Verify empty JSON extraction result returns 'partial' status."""

@@ -110,7 +110,8 @@ class RemoteWorkerClient:
             # that advertises higher capacity through a different engine interface.
             capabilities = self.adapter.capabilities.model_copy(update={"supports_concurrency": False, "max_concurrency": 1})
             await ws.send(WorkerRegister(worker_id=self.worker_id, model_id=self.adapter.model_id,
-                token=self.auth_token, capabilities=capabilities, device_info=get_gpu_info(), protocol_version=2).model_dump_json())
+                token=self.auth_token, capabilities=capabilities, device_info=get_gpu_info(), protocol_version=2,
+                cache_fingerprint=self.adapter.cache_fingerprint).model_dump_json())
             ack = GatewayRegisterAck.model_validate(json.loads(await asyncio.wait_for(ws.recv(), 5)))
             if ack.status != "registered":
                 raise RuntimeError("Worker registration rejected")

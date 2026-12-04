@@ -40,8 +40,8 @@ jobs:
         run: |
           docker build -t vlm-gateway:ci -f infra/docker/Dockerfile.gateway .
 
-      - name: Verify Gateway Container Auth and Session Ownership
+      - name: Verify Gateway Container Auth, Lifecycle and Cache
         env:
           VLM_TEST_GATEWAY_IMAGE: vlm-gateway:ci
         run: |
-          python -m pytest -q tests/integration/test_gateway_security.py tests/integration/test_p0b_gateway_lifecycle.py
+          python -m pytest -q tests/integration/test_gateway_security.py tests/integration/test_p0b_gateway_lifecycle.py tests/integration/test_p0c_gateway_cache.py

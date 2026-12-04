@@ -10,6 +10,7 @@ from PIL import Image
 from packages.image_processing.dynamic_resizer import DynamicResizer, ResolutionPolicy
 from packages.image_processing.resizer import prepare_image
 from .base import BaseModelAdapter, InferenceResult
+from packages.caching.identity import deployment_fingerprint
 from packages.contracts.control import current_control, check_execution
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"
@@ -30,6 +31,7 @@ class QwenVLAdapter(BaseModelAdapter):
         self.resolution_policy = resolution_policy
         self.resizer = DynamicResizer(resolution_policy) if resolution_policy else None
         self.revision: str | None = None
+        self._cache_fingerprint: str | None = None
         self.device_name: str = "cuda:0"
         self.processor: Any = None
         self.model: Any = None
@@ -42,6 +44,8 @@ class QwenVLAdapter(BaseModelAdapter):
     def load(self, config: dict[str, Any] | None = None) -> None:
         """Load Qwen-VL model weights with float16 and eager/sdpa attention."""
         self._status = "LOADING"
+        self.revision = None
+        self._cache_fingerprint = None
         cfg = config or {}
         try:
             # Validate revision before heavy torch/transformers imports
@@ -120,6 +124,23 @@ class QwenVLAdapter(BaseModelAdapter):
             if not self.device_name.startswith("cuda") and quant_mode == "none":
                 self.model = self.model.to(self.device_name)
 
+            # Only a loaded model AND processor at the same immutable revision
+            # can advertise a reusable deployment. Floating revisions bypass.
+            if self.revision and type(self) is QwenVLAdapter:
+                try:
+                    hardware = str(torch.cuda.get_device_properties(self.model.device)) if self.device_name.startswith("cuda") else "cpu"
+                    self._cache_fingerprint = deployment_fingerprint({
+                        "adapter_source": "packages/model_adapters/qwen_vl.py", "model": self.model_id,
+                        "weights_revision": self.revision, "processor_revision": self.revision,
+                        "dtype": str(dtype), "quantization": quant_mode, "attention": attn_impl,
+                        "device": self.device_name, "hardware": hardware,
+                        "cuda": getattr(getattr(torch, "version", None), "cuda", None),
+                        "max_image_edge": self.max_image_edge, "resolution_policy": self.resolution_policy,
+                        "processor_options": processor_kwargs,
+                        "generation_config": self.model.generation_config.to_dict(),
+                    })
+                except Exception:
+                    self._cache_fingerprint = None
             self._status = "READY"
             self._error_message = None
 
@@ -128,6 +149,10 @@ class QwenVLAdapter(BaseModelAdapter):
             self._status = "ERROR"
             self._error_message = f"Failed to load Qwen model: {exc}"
             raise RuntimeError(self._error_message) from exc
+
+    @property
+    def cache_fingerprint(self) -> str | None:
+        return self._cache_fingerprint if self.status == "READY" else None
 
     def infer(
         self,

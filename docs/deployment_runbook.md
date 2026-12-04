@@ -183,3 +183,34 @@ Nếu phát hiện kết quả suy luận cũ bị lưu cache không đúng:
 ```bash
 curl -X POST http://localhost:8000/v1/cache/clear
 ```
+
+
+### Response-cache configuration (P0-C)
+
+| Environment | Default | Meaning |
+|---|---:|---|
+| `VLM_ENABLE_CACHE` | `true` | Gateway response-cache switch |
+| `VLM_CACHE_NAMESPACE` | `default` | Server-owned, single authorization domain; never take from a client header |
+| `VLM_CACHE_MAX_ENTRIES` | `1000` | Count bound; zero disables storage |
+| `VLM_CACHE_MAX_BYTES` | `67108864` | Total retained UTF-8 keys + JSON bytes (64 MiB) |
+| `VLM_CACHE_MAX_ENTRY_BYTES` | `1048576` | Per-entry key + JSON bytes (1 MiB) |
+| `VLM_CACHE_TTL_SEC` | `3600` | Monotonic TTL; zero disables storage |
+
+Negative capacities, negative TTL and non-finite TTL fail validation, including
+values read from environment. Entry overhead/RSS is additional to serialized byte
+accounting and is also constrained by the entry-count bound. Oversized responses
+still return normally but are not retained. No Redis or persistent cache is added.
+
+Use the same configured Bearer token on cache stats/clear when auth is enabled.
+Clear does not cancel inference; it prevents already-admitted jobs from repopulating
+the cleared cache. On deployment replacement, stop/drain the old worker and start
+one loaded at the desired immutable revision. New fingerprint means a distinct key;
+old unreachable entries remain bounded until TTL/LRU/clear. Do not hot-swap an
+adapter's weights/config inside an established worker session.
+
+Qwen's existing `revision` load setting must pin a 40-character commit SHA for
+response caching. Model and processor use that same revision. Unpinned Qwen,
+legacy registrations and custom adapters continue inference while bypassing cache.
+Mixed-fingerprint pools intentionally bypass cache lookup. CPU/mock checks prove
+cache/transport behavior, not GPU quality or throughput. See
+[the P0-C implementation evidence](../reports/P0C_IMPLEMENTATION_2026-12-04.md).

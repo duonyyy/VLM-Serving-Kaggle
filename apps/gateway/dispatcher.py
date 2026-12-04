@@ -10,8 +10,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from packages.caching.cache import InferenceCache
+from packages.caching.policy import response_cache_key, semantic_response
 from packages.contracts.errors import ModelNotFoundError
-from packages.contracts.models import matches_model_id
+from packages.contracts.models import matches_model_id, canonical_model_id
 from packages.contracts.limits import PayloadTooLargeError, MAX_MESSAGE_BYTES
 from packages.contracts.protocol import GatewayJobCancel, GatewayJobDispatch, WorkerJobResult, WorkerJobCancelAck
 from packages.telemetry.logging import get_logger
@@ -61,11 +62,13 @@ class JobDispatcher:
         scheduler: WorkerScheduler | None = None,
         cancel_grace_sec: float = 5.0,
         max_queue_bytes: int = 128 * 1024 * 1024,
+        cache_namespace: str = "default",
     ) -> None:
         self.registry = registry
         self.max_queue_size = max_queue_size
         self.default_timeout_sec = default_timeout_sec
         self.cache = cache
+        self.cache_namespace = cache_namespace
         self.scheduler = scheduler or WorkerScheduler(SchedulingStrategy.LEAST_LOADED)
         self.cancel_grace_sec = cancel_grace_sec
         self.max_queue_bytes = max_queue_bytes
@@ -88,70 +91,21 @@ class JobDispatcher:
     def pending_count(self) -> int:
         return len(self._pending_jobs)
 
-    def _extract_cache_key(self, endpoint: str, payload: dict[str, Any], model_id: str | None) -> str | None:
-        """Construct deterministic cache key preserving message boundaries, roles, and extra params."""
+    def _extract_cache_key(self, endpoint: str, payload: dict[str, Any], model_id: str | None,
+                           worker: ConnectedWorker | None = None) -> str | None:
         if self.cache is None:
             return None
-
-        # Non-deterministic sampling or streaming bypasses cache
-        if payload.get("stream", False):
-            return None
-        if payload.get("temperature", 0.0) != 0.0:
-            return None
-
-        model = model_id or payload.get("model") or "unknown"
-        extra: dict[str, Any] = {
-            "temp": payload.get("temperature", 0.0),
-            "max_tokens": payload.get("max_tokens"),
-        }
-        if payload.get("extra_params"):
-            extra["extra_params"] = payload["extra_params"]
-
-        img_parts: list[str] = []
-        prompt_repr = ""
-
-        if endpoint == "/v1/chat/completions":
-            messages = payload.get("messages") or []
-            # Preserve message boundaries and roles canonically
-            canonical_messages = []
-            for msg in messages:
-                role = msg.get("role", "")
-                content = msg.get("content", "")
-                if isinstance(content, str):
-                    canonical_messages.append({"role": role, "content": content})
-                elif isinstance(content, list):
-                    parts = []
-                    for part in content:
-                        if isinstance(part, dict):
-                            if part.get("type") == "text":
-                                parts.append({"type": "text", "text": part.get("text", "")})
-                            elif part.get("type") == "image_url":
-                                img_info = part.get("image_url", {})
-                                url = img_info.get("url", "") if isinstance(img_info, dict) else ""
-                                parts.append({"type": "image_url", "url": url})
-                                if url:
-                                    img_parts.append(url)
-                    canonical_messages.append({"role": role, "content": parts})
-            prompt_repr = json.dumps(canonical_messages, sort_keys=True, ensure_ascii=False)
-
-        elif endpoint == "/v1/extract":
-            prompt = payload.get("prompt") or payload.get("schema_name") or "extract"
-            if payload.get("image_url"):
-                img_parts.append(str(payload["image_url"]))
-            extra["schema_name"] = payload.get("schema_name")
-            extra["fields"] = payload.get("fields")
-            prompt_repr = prompt
-
-        if not img_parts and not prompt_repr:
-            return None
-
-        return InferenceCache.generate_key(
-            endpoint=endpoint,
-            model=model,
-            prompt=prompt_repr,
-            image_bytes_or_url="|".join(img_parts),
-            extra_params=extra,
-        )
+        if worker is None:
+            candidates = [w for w in self.registry.sessions.values()
+                          if matches_model_id(model_id or payload.get("model"), w.model_id)]
+            identities = {(canonical_model_id(w.model_id), w.cache_fingerprint) for w in candidates}
+            # Never choose one deployment's cached result for an ambiguous selector,
+            # heterogeneous pool, legacy worker, or unhealthy/quarantined session.
+            if len(identities) != 1 or any(w.quarantined or w.status == "unhealthy" for w in candidates):
+                return None
+            worker = candidates[0]
+        return response_cache_key(endpoint, payload, model=worker.model_id,
+            deployment_fingerprint=worker.cache_fingerprint, namespace=self.cache_namespace)
 
     async def dispatch_job(
         self, endpoint: str, payload: dict[str, Any], request_id: str,
@@ -160,6 +114,7 @@ class JobDispatcher:
         payload_size_bytes: int | None = None,
     ) -> dict[str, Any]:
         """One admission deadline covers queueing, socket send, and execution."""
+        cache_started = time.perf_counter()
         timeout = self.default_timeout_sec if timeout_sec is None else timeout_sec
         deadline = time.monotonic() + timeout
         if deadline_monotonic is not None:
@@ -174,18 +129,22 @@ class JobDispatcher:
             matches_model_id(requested_model, worker.model_id) for worker in self.registry.sessions.values()
         ):
             raise ModelNotFoundError(f"Model '{requested_model}' not found in the active worker pool")
+        cache_generation = self.cache.generation if self.cache is not None else None
         cache_key = self._extract_cache_key(endpoint, payload, model_id)
         if cache_key and self.cache is not None:
             cached_result = self.cache.get(cache_key)
             global_metrics.record_cache(hit=cached_result is not None)
             if cached_result is not None:
-                fresh_result = json.loads(json.dumps(cached_result))
+                fresh_result = cached_result
                 if endpoint == "/v1/chat/completions":
                     fresh_result["id"] = f"chatcmpl-{uuid.uuid4().hex[:12]}"
                     fresh_result["created"] = int(time.time())
                 elif endpoint == "/v1/extract":
                     fresh_result["request_id"] = request_id
-                fresh_result["timing"] = {"preprocessing_ms": 0.0, "inference_ms": 0.0, "total_ms": 0.5}
+                fresh_result["timing"] = {"preprocessing_ms": 0.0, "inference_ms": 0.0,
+                    "total_ms": round((time.perf_counter() - cache_started) * 1000, 3)}
+                if time.monotonic() >= deadline:
+                    raise JobTimeoutError("Request deadline exceeded during cache lookup")
                 fresh_result["cached"] = True
                 return fresh_result
         job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -206,6 +165,7 @@ class JobDispatcher:
                 raise asyncio.TimeoutError
             if worker is None:
                 raise NoWorkerAvailableError(f"No available remote worker serving model '{requested_model or 'any'}'")
+            cache_key = self._extract_cache_key(endpoint, payload, model_id, worker)
             state.worker = worker
             state.phase = "running"
             self._job_worker_map[job_id] = worker.session_id
@@ -244,7 +204,11 @@ class JobDispatcher:
                 raise RemoteWorkerExecutionError(result.error or "Remote worker failed without details")
             data = result.result or {}
             if cache_key and self.cache is not None:
-                self.cache.set(cache_key, data)
+                semantic = semantic_response(endpoint, data, worker.model_id)
+                if semantic is not None and result.error_code is None:
+                    timing = data.get("timing") or {}
+                    self.cache.set(cache_key, semantic, generation=cache_generation,
+                                   source_latency_ms=timing.get("total_ms"))
             return data
         except asyncio.TimeoutError:
             self._request_cancel(job_id, "deadline_exceeded")
@@ -392,6 +356,8 @@ class JobDispatcher:
     async def maintain(self) -> None:
         while True:
             self.registry.prune_stale_workers()
+            if self.cache is not None:
+                self.cache.expire()
             await asyncio.sleep(min(1.0, max(0.02, self.registry.heartbeat_ttl_sec / 2)))
 
     async def close(self) -> None:

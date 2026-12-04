@@ -8,6 +8,7 @@ from typing import Any
 from PIL import Image
 
 from .base import BaseModelAdapter, InferenceResult
+from packages.caching.identity import deployment_fingerprint
 from packages.contracts.control import current_control, check_execution
 
 
@@ -36,6 +37,14 @@ class MockAdapter(BaseModelAdapter):
         self.fail_on_prompt = cfg.get("fail_on_prompt")
         self._status = "READY"
         self._error_message = None
+
+    @property
+    def cache_fingerprint(self) -> str | None:
+        if type(self) is not MockAdapter or self.status != "READY":
+            return None
+        return deployment_fingerprint({"adapter_source": "packages/model_adapters/mock_adapter.py",
+            "model": self.model_id, "kind": "CPU_MOCK", "simulate_oom": self.simulate_oom,
+            "fail_on_prompt": self.fail_on_prompt})
 
     def infer(
         self,

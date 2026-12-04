@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class GatewayConfig(BaseModel):
     """Gateway runtime parameters loaded from environment or defaults."""
+
+    model_config = ConfigDict(validate_default=True)
 
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000)
@@ -43,12 +45,17 @@ class GatewayConfig(BaseModel):
     )
     cache_max_entries: int = Field(
         default_factory=lambda: int(os.getenv("VLM_CACHE_MAX_ENTRIES", "1000")),
-        description="Max entries stored in response cache",
+        ge=0,
+        description="Max entries stored in response cache; zero disables storage",
     )
     cache_ttl_sec: float = Field(
         default_factory=lambda: float(os.getenv("VLM_CACHE_TTL_SEC", "3600.0")),
-        description="TTL for cached responses in seconds",
+        ge=0, allow_inf_nan=False,
+        description="TTL for cached responses in seconds; zero disables storage",
     )
+    cache_max_bytes: int = Field(default_factory=lambda: int(os.getenv("VLM_CACHE_MAX_BYTES", str(64 * 1024 * 1024))), ge=0)
+    cache_max_entry_bytes: int = Field(default_factory=lambda: int(os.getenv("VLM_CACHE_MAX_ENTRY_BYTES", str(1024 * 1024))), ge=0)
+    cache_namespace: str = Field(default_factory=lambda: os.getenv("VLM_CACHE_NAMESPACE", "default"), min_length=1)
     scheduling_strategy: str = Field(
         default_factory=lambda: os.getenv("VLM_SCHEDULING_STRATEGY", "least_loaded"),
         description="Worker selection policy: least_loaded, round_robin, model_affinity",

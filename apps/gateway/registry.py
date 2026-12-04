@@ -37,6 +37,7 @@ class ConnectedWorker(BaseModel):
     gpu_vram_allocated_bytes: int = 0
     quarantined: bool = False
     protocol_version: int = 1
+    cache_fingerprint: str | None = None
 
     @property
     def available(self) -> bool:
@@ -89,6 +90,7 @@ class WorkerRegistry:
             websocket=websocket,
             max_concurrency=max_conc,
             protocol_version=reg.protocol_version,
+            cache_fingerprint=reg.cache_fingerprint,
         )
         self.sessions[session_id] = worker
         logger.info(f"Worker '{reg.worker_id}' registered successfully (session: {session_id}, model: {reg.model_id})")

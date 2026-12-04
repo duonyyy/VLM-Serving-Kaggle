@@ -35,7 +35,7 @@ flowchart LR
 - **Tương thích chuẩn OpenAI**: Hỗ trợ đầy đủ endpoint `/v1/chat/completions` (đa phương thức và thuần văn bản), `/v1/models`, `/health`, `/metrics`.
 - **Ràng buộc bảo mật & Session Ownership**: Xác thực token 2 chiều, ràng buộc phiên WebSocket theo từng socket kết nối, chặn giả mạo heartbeat và job result từ worker khác.
 - **Hàng đợi & Điều phối thông minh (Scheduler)**: Hỗ trợ các chiến lược `least_loaded`, `round_robin`, `model_affinity` với nhận diện alias (`qwen3-vl-2b` $\leftrightarrow$ `Qwen/Qwen3-VL-2B-Instruct`).
-- **Bộ nhớ đệm thông minh (Inference Cache)**: Lưu trữ kết quả suy luận với khóa băm SHA-256 canonical (bảo toàn cấu trúc ranh giới tin nhắn, vai trò role và các tham số sampling `extra_params`). Khi cache hit, tự động tạo mới envelope, ID và timestamp.
+- **Bộ nhớ đệm kết quả (Inference Cache)**: Key canonical theo request, namespace phía server và fingerprint bản triển khai. Bỏ qua URL thay đổi được, sampling, streaming và `extra_params`; chỉ lưu kết quả thành công. Cache hit tạo envelope mới; LRU có TTL monotonic và giới hạn dung lượng byte. Xem [bằng chứng P0-C](reports/P0C_IMPLEMENTATION_2026-12-04.md).
 - **Trích xuất tài liệu có cấu trúc (`/v1/extract`)**: Trích xuất thông tin hóa đơn (Invoice) sang JSON với cơ chế kiểm tra bằng chứng (evidence check), phân định rõ trạng thái `completed` và `partial`.
 - **Hỗ trợ ảnh lớn & Xử lý an toàn**: Nâng trần WebSocket payload lên 32 MiB, kiểm tra MIME/magic bytes, phòng chống SSRF và tối ưu hóa kích thước ảnh tự động (`DynamicResizer`).
 
